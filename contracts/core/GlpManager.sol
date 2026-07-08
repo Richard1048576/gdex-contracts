@@ -137,7 +137,10 @@ contract GlpManager is ReentrancyGuard, Governable, IGlpManager {
         uint256 length = vault.allWhitelistedTokensLength();
         uint256 aum = aumAddition;
         uint256 shortProfits = 0;
+        uint256 longProfits = 0;
+        uint256 totalLongSize = 0;
         IVault _vault = vault;
+        address _collateralToken = _vault.collateralToken();
 
         for (uint256 i = 0; i < length; i++) {
             address token = vault.allWhitelistedTokens(i);
@@ -148,33 +151,51 @@ contract GlpManager is ReentrancyGuard, Governable, IGlpManager {
             }
 
             uint256 price = maximise ? _vault.getMaxPrice(token) : _vault.getMinPrice(token);
-            uint256 poolAmount = _vault.poolAmounts(token);
             uint256 decimals = _vault.tokenDecimals(token);
 
-            if (_vault.stableTokens(token)) {
+            if (token == _collateralToken) {
+                uint256 poolAmount = _vault.poolAmounts(token);
                 aum = aum.add(poolAmount.mul(price).div(10 ** decimals));
             } else {
-                // add global short profit / loss
-                uint256 size = _vault.globalShortSizes(token);
-
-                if (size > 0) {
-                    (uint256 delta, bool hasProfit) = getGlobalShortDelta(token, price, size);
-                    if (!hasProfit) {
-                        // add losses from shorts
-                        aum = aum.add(delta);
-                    } else {
-                        shortProfits = shortProfits.add(delta);
+                {
+                    uint256 shortSize = _vault.globalShortSizes(token);
+                    if (shortSize > 0) {
+                        (uint256 delta, bool hasProfit) = getGlobalShortDelta(token, price, shortSize);
+                        if (!hasProfit) {
+                            aum = aum.add(delta);
+                        } else {
+                            shortProfits = shortProfits.add(delta);
+                        }
                     }
                 }
 
-                aum = aum.add(_vault.guaranteedUsd(token));
-
-                uint256 reservedAmount = _vault.reservedAmounts(token);
-                aum = aum.add(poolAmount.sub(reservedAmount).mul(price).div(10 ** decimals));
+                {
+                    uint256 longSize = _vault.globalLongSizes(token);
+                    if (longSize > 0) {
+                        totalLongSize = totalLongSize.add(longSize);
+                        (uint256 delta, bool hasProfit) = getGlobalLongDelta(token, price, longSize);
+                        if (!hasProfit) {
+                            aum = aum.add(delta);
+                        } else {
+                            longProfits = longProfits.add(delta);
+                        }
+                    }
+                }
             }
         }
 
-        aum = shortProfits > aum ? 0 : aum.sub(shortProfits);
+        uint256 traderProfits = shortProfits.add(longProfits);
+        aum = traderProfits > aum ? 0 : aum.sub(traderProfits);
+
+        // Long collateral is deposited into poolAmounts[collateralToken] (Vault.increasePosition),
+        // but it belongs to traders, not LPs, and is returned on close. Counting it in AUM
+        // overvalues GLP and lets an attacker mint -> open long -> redeem to drain other LPs.
+        // Long collateral currently in the pool == sum(globalLongSizes) - guaranteedUsd[collateralToken]
+        // (globalLongSizes, guaranteedUsd and the pool deposit move in lockstep on open/close/liq; fees cancel).
+        uint256 guaranteed = _vault.guaranteedUsd(_collateralToken);
+        uint256 longCollateral = totalLongSize > guaranteed ? totalLongSize.sub(guaranteed) : 0;
+        aum = longCollateral > aum ? 0 : aum.sub(longCollateral);
+
         return aumDeduction > aum ? 0 : aum.sub(aumDeduction);
     }
 
@@ -206,18 +227,29 @@ contract GlpManager is ReentrancyGuard, Governable, IGlpManager {
             .div(BASIS_POINTS_DIVISOR);
     }
 
+    function getGlobalLongDelta(address _token, uint256 _price, uint256 _size) public view returns (uint256, bool) {
+        uint256 averagePrice = vault.globalLongAveragePrices(_token);
+        uint256 priceDelta = averagePrice > _price ? averagePrice.sub(_price) : _price.sub(averagePrice);
+        uint256 delta = _size.mul(priceDelta).div(averagePrice);
+        return (delta, _price > averagePrice);
+    }
+
     function _addLiquidity(address _fundingAccount, address _account, address _token, uint256 _amount, uint256 _minUsdg, uint256 _minGlp) private returns (uint256) {
         require(_amount > 0, "GlpManager: invalid _amount");
+        require(_token == vault.collateralToken(), "GlpManager: invalid token");
 
-        // calculate aum before buyUSDG
+        // calculate aum before the pool deposit
         uint256 aumInUsdg = getAumInUsdg(true);
+        uint256 aum = getAum(true);
         uint256 glpSupply = IERC20(glp).totalSupply();
 
         IERC20(_token).safeTransferFrom(_fundingAccount, address(vault), _amount);
-        uint256 usdgAmount = vault.buyUSDG(_token, address(this));
+        uint256 usdAmount = vault.tokenToUsdMin(_token, _amount);
+        uint256 usdgAmount = usdAmount.mul(10 ** USDG_DECIMALS).div(PRICE_PRECISION);
         require(usdgAmount >= _minUsdg, "GlpManager: insufficient USDG output");
+        vault.directPoolDeposit(_token);
 
-        uint256 mintAmount = aumInUsdg == 0 ? usdgAmount : usdgAmount.mul(glpSupply).div(aumInUsdg);
+        uint256 mintAmount = aum == 0 ? usdgAmount : usdAmount.mul(glpSupply).div(aum);
         require(mintAmount >= _minGlp, "GlpManager: insufficient GLP output");
 
         IMintable(glp).mint(_account, mintAmount);
@@ -235,18 +267,17 @@ contract GlpManager is ReentrancyGuard, Governable, IGlpManager {
 
         // calculate aum before sellUSDG
         uint256 aumInUsdg = getAumInUsdg(false);
+        uint256 aum = getAum(false);
         uint256 glpSupply = IERC20(glp).totalSupply();
 
-        uint256 usdgAmount = _glpAmount.mul(aumInUsdg).div(glpSupply);
-        uint256 usdgBalance = IERC20(usdg).balanceOf(address(this));
-        if (usdgAmount > usdgBalance) {
-            IUSDG(usdg).mint(address(this), usdgAmount.sub(usdgBalance));
-        }
+        uint256 usdAmount = _glpAmount.mul(aum).div(glpSupply);
+        uint256 usdgAmount = usdAmount.mul(10 ** USDG_DECIMALS).div(PRICE_PRECISION);
 
         IMintable(glp).burn(_account, _glpAmount);
 
-        IERC20(usdg).transfer(address(vault), usdgAmount);
-        uint256 amountOut = vault.sellUSDG(_tokenOut, _receiver);
+        require(_tokenOut == vault.collateralToken(), "GlpManager: invalid tokenOut");
+        uint256 amountOut = vault.usdToTokenMin(_tokenOut, usdAmount);
+        vault.withdrawPoolAmount(_tokenOut, amountOut, _receiver);
         require(amountOut >= _minOut, "GlpManager: insufficient output");
 
         emit RemoveLiquidity(_account, _tokenOut, _glpAmount, aumInUsdg, glpSupply, usdgAmount, amountOut);

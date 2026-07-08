@@ -15,6 +15,7 @@ interface IVault {
     function router() external view returns (address);
     function usdg() external view returns (address);
     function gov() external view returns (address);
+    function collateralToken() external view returns (address);
 
     function whitelistedTokenCount() external view returns (uint256);
     function maxLeverage() external view returns (uint256);
@@ -46,6 +47,7 @@ interface IVault {
     function setMaxGasPrice(uint256 _maxGasPrice) external;
     function setUsdgAmount(address _token, uint256 _amount) external;
     function setBufferAmount(address _token, uint256 _amount) external;
+    function setMaxGlobalLongSize(address _token, uint256 _amount) external;
     function setMaxGlobalShortSize(address _token, uint256 _amount) external;
     function setInPrivateLiquidationMode(bool _inPrivateLiquidationMode) external;
     function setLiquidator(address _liquidator, bool _isActive) external;
@@ -78,6 +80,7 @@ interface IVault {
     function withdrawFees(address _token, address _receiver) external returns (uint256);
 
     function directPoolDeposit(address _token) external;
+    function withdrawPoolAmount(address _token, uint256 _amount, address _receiver) external;
     function buyUSDG(address _token, address _receiver) external returns (uint256);
     function sellUSDG(address _token, address _receiver) external returns (uint256);
     function swap(address _tokenIn, address _tokenOut, address _receiver) external returns (uint256);
@@ -86,6 +89,7 @@ interface IVault {
     function validateLiquidation(address _account, address _collateralToken, address _indexToken, bool _isLong, bool _raise) external view returns (uint256, uint256);
     function liquidatePosition(address _account, address _collateralToken, address _indexToken, bool _isLong, address _feeReceiver) external;
     function tokenToUsdMin(address _token, uint256 _tokenAmount) external view returns (uint256);
+    function usdToTokenMin(address _token, uint256 _usdAmount) external view returns (uint256);
 
     function priceFeed() external view returns (address);
     function fundingRateFactor() external view returns (uint256);
@@ -110,6 +114,9 @@ interface IVault {
     function feeReserves(address _token) external view returns (uint256);
     function globalShortSizes(address _token) external view returns (uint256);
     function globalShortAveragePrices(address _token) external view returns (uint256);
+    function globalLongSizes(address _token) external view returns (uint256);
+    function globalLongAveragePrices(address _token) external view returns (uint256);
+    function maxGlobalLongSizes(address _token) external view returns (uint256);
     function maxGlobalShortSizes(address _token) external view returns (uint256);
     function tokenDecimals(address _token) external view returns (uint256);
     function tokenWeights(address _token) external view returns (uint256);

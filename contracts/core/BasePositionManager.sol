@@ -170,7 +170,9 @@ contract BasePositionManager is IBasePositionManager, ReentrancyGuard, Governabl
 
         if (_isLong) {
             uint256 maxGlobalLongSize = maxGlobalLongSizes[_indexToken];
-            if (maxGlobalLongSize > 0 && IVault(vault).guaranteedUsd(_indexToken).add(_sizeDelta) > maxGlobalLongSize) {
+            // long OI is tracked in globalLongSizes[indexToken]; guaranteedUsd is keyed by the
+            // collateral token (single stablecoin) here, so it is always 0 for indexToken.
+            if (maxGlobalLongSize > 0 && IVault(vault).globalLongSizes(_indexToken).add(_sizeDelta) > maxGlobalLongSize) {
                 revert("max longs exceeded");
             }
         } else {

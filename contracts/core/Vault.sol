@@ -11,6 +11,7 @@ import "../tokens/interfaces/IUSDG.sol";
 import "./interfaces/IVault.sol";
 import "./interfaces/IVaultUtils.sol";
 import "./interfaces/IVaultPriceFeed.sol";
+import "./interfaces/INativeOracleAdapter.sol";
 
 contract Vault is ReentrancyGuard, IVault {
     using SafeMath for uint256;
@@ -37,7 +38,7 @@ contract Vault is ReentrancyGuard, IVault {
     uint256 public constant MAX_FUNDING_RATE_FACTOR = 10000; // 1%
 
     bool public override isInitialized;
-    bool public override isSwapEnabled = true;
+    bool public override isSwapEnabled = false;
     bool public override isLeverageEnabled = true;
 
     IVaultUtils public vaultUtils;
@@ -49,6 +50,7 @@ contract Vault is ReentrancyGuard, IVault {
 
     address public override usdg;
     address public override gov;
+    address public override collateralToken;
 
     uint256 public override whitelistedTokenCount;
 
@@ -133,7 +135,13 @@ contract Vault is ReentrancyGuard, IVault {
 
     mapping (address => uint256) public override globalShortSizes;
     mapping (address => uint256) public override globalShortAveragePrices;
+    mapping (address => uint256) public override globalLongSizes;
+    mapping (address => uint256) public override globalLongAveragePrices;
+    mapping (address => uint256) public override maxGlobalLongSizes;
     mapping (address => uint256) public override maxGlobalShortSizes;
+
+    mapping (bytes32 => uint256) public positionLastIncreasedBlock;
+    mapping (bytes32 => uint128) public positionLastIncreasedPriceNonce;
 
     mapping (uint256 => string) public errors;
 
@@ -197,6 +205,8 @@ contract Vault is ReentrancyGuard, IVault {
 
     event UpdateFundingRate(address token, uint256 fundingRate);
     event UpdatePnl(bytes32 key, bool hasProfit, uint256 delta);
+    event SetCollateralToken(address token);
+    event SetMaxGlobalLongSize(address token, uint256 amount);
 
     event CollectSwapFees(address token, uint256 feeUsd, uint256 feeTokens);
     event CollectMarginFees(address token, uint256 feeUsd, uint256 feeTokens);
@@ -317,6 +327,20 @@ contract Vault is ReentrancyGuard, IVault {
         maxGlobalShortSizes[_token] = _amount;
     }
 
+    function setMaxGlobalLongSize(address _token, uint256 _amount) external override {
+        _onlyGov();
+        maxGlobalLongSizes[_token] = _amount;
+        emit SetMaxGlobalLongSize(_token, _amount);
+    }
+
+    function setCollateralToken(address _collateralToken) external {
+        _onlyGov();
+        _validate(whitelistedTokens[_collateralToken], 13);
+        _validate(stableTokens[_collateralToken], 14);
+        collateralToken = _collateralToken;
+        emit SetCollateralToken(_collateralToken);
+    }
+
     function setFees(
         uint256 _taxBasisPoints,
         uint256 _stableTaxBasisPoints,
@@ -367,6 +391,17 @@ contract Vault is ReentrancyGuard, IVault {
         bool _isShortable
     ) external override {
         _onlyGov();
+        if (_isStable) {
+            if (collateralToken != address(0)) {
+                _validate(_token == collateralToken, 13);
+            } else {
+                collateralToken = _token;
+                emit SetCollateralToken(_token);
+            }
+        } else {
+            _validate(_isShortable, 13);
+        }
+
         // increment token count for the first time
         if (!whitelistedTokens[_token]) {
             whitelistedTokenCount = whitelistedTokenCount.add(1);
@@ -378,13 +413,13 @@ contract Vault is ReentrancyGuard, IVault {
 
         whitelistedTokens[_token] = true;
         tokenDecimals[_token] = _tokenDecimals;
-        tokenWeights[_token] = _tokenWeight;
+        tokenWeights[_token] = _isStable ? 0 : _tokenWeight;
         minProfitBasisPoints[_token] = _minProfitBps;
         maxUsdgAmounts[_token] = _maxUsdgAmount;
         stableTokens[_token] = _isStable;
         shortableTokens[_token] = _isShortable;
 
-        totalTokenWeights = _totalTokenWeights.add(_tokenWeight);
+        totalTokenWeights = _totalTokenWeights.add(_isStable ? 0 : _tokenWeight);
 
         // validate price feed
         getMaxPrice(_token);
@@ -421,16 +456,9 @@ contract Vault is ReentrancyGuard, IVault {
         approvedRouters[msg.sender][_router] = false;
     }
 
-    function setUsdgAmount(address _token, uint256 _amount) external override {
+    function setUsdgAmount(address, uint256) external override {
         _onlyGov();
-
-        uint256 usdgAmount = usdgAmounts[_token];
-        if (_amount > usdgAmount) {
-            _increaseUsdgAmount(_token, _amount.sub(usdgAmount));
-            return;
-        }
-
-        _decreaseUsdgAmount(_token, usdgAmount.sub(_amount));
+        revert("Vault: USDG disabled");
     }
 
     // the governance controlling this function should have a timelock
@@ -442,6 +470,7 @@ contract Vault is ReentrancyGuard, IVault {
     // deposit into the pool without minting USDG tokens
     // useful in allowing the pool to become over-collaterised
     function directPoolDeposit(address _token) external override nonReentrant {
+        _validate(_token == collateralToken, 14);
         _validate(whitelistedTokens[_token], 14);
         uint256 tokenAmount = _transferIn(_token);
         _validate(tokenAmount > 0, 15);
@@ -449,115 +478,24 @@ contract Vault is ReentrancyGuard, IVault {
         emit DirectPoolDeposit(_token, tokenAmount);
     }
 
-    function buyUSDG(address _token, address _receiver) external override nonReentrant returns (uint256) {
-        _validateManager();
-        _validate(whitelistedTokens[_token], 16);
-        useSwapPricing = true;
-
-        uint256 tokenAmount = _transferIn(_token);
-        _validate(tokenAmount > 0, 17);
-
-        updateCumulativeFundingRate(_token, _token);
-
-        uint256 price = getMinPrice(_token);
-
-        uint256 usdgAmount = tokenAmount.mul(price).div(PRICE_PRECISION);
-        usdgAmount = adjustForDecimals(usdgAmount, _token, usdg);
-        _validate(usdgAmount > 0, 18);
-
-        uint256 feeBasisPoints = vaultUtils.getBuyUsdgFeeBasisPoints(_token, usdgAmount);
-        uint256 amountAfterFees = _collectSwapFees(_token, tokenAmount, feeBasisPoints);
-        uint256 mintAmount = amountAfterFees.mul(price).div(PRICE_PRECISION);
-        mintAmount = adjustForDecimals(mintAmount, _token, usdg);
-
-        _increaseUsdgAmount(_token, mintAmount);
-        _increasePoolAmount(_token, amountAfterFees);
-
-        IUSDG(usdg).mint(_receiver, mintAmount);
-
-        emit BuyUSDG(_receiver, _token, tokenAmount, mintAmount, feeBasisPoints);
-
-        useSwapPricing = false;
-        return mintAmount;
+    function withdrawPoolAmount(address _token, uint256 _amount, address _receiver) external override nonReentrant {
+        _validate(msg.sender == gov || isManager[msg.sender], 54);
+        _validate(_token == collateralToken, 14);
+        _decreasePoolAmount(_token, _amount);
+        _validateBufferAmount(_token);
+        _transferOut(_token, _amount, _receiver);
     }
 
-    function sellUSDG(address _token, address _receiver) external override nonReentrant returns (uint256) {
-        _validateManager();
-        _validate(whitelistedTokens[_token], 19);
-        useSwapPricing = true;
-
-        uint256 usdgAmount = _transferIn(usdg);
-        _validate(usdgAmount > 0, 20);
-
-        updateCumulativeFundingRate(_token, _token);
-
-        uint256 redemptionAmount = getRedemptionAmount(_token, usdgAmount);
-        _validate(redemptionAmount > 0, 21);
-
-        _decreaseUsdgAmount(_token, usdgAmount);
-        _decreasePoolAmount(_token, redemptionAmount);
-
-        IUSDG(usdg).burn(address(this), usdgAmount);
-
-        // the _transferIn call increased the value of tokenBalances[usdg]
-        // usually decreases in token balances are synced by calling _transferOut
-        // however, for usdg, the tokens are burnt, so _updateTokenBalance should
-        // be manually called to record the decrease in tokens
-        _updateTokenBalance(usdg);
-
-        uint256 feeBasisPoints = vaultUtils.getSellUsdgFeeBasisPoints(_token, usdgAmount);
-        uint256 amountOut = _collectSwapFees(_token, redemptionAmount, feeBasisPoints);
-        _validate(amountOut > 0, 22);
-
-        _transferOut(_token, amountOut, _receiver);
-
-        emit SellUSDG(_receiver, _token, usdgAmount, amountOut, feeBasisPoints);
-
-        useSwapPricing = false;
-        return amountOut;
+    function buyUSDG(address, address) external override returns (uint256) {
+        revert("Vault: USDG disabled");
     }
 
-    function swap(address _tokenIn, address _tokenOut, address _receiver) external override nonReentrant returns (uint256) {
-        _validate(isSwapEnabled, 23);
-        _validate(whitelistedTokens[_tokenIn], 24);
-        _validate(whitelistedTokens[_tokenOut], 25);
-        _validate(_tokenIn != _tokenOut, 26);
+    function sellUSDG(address, address) external override returns (uint256) {
+        revert("Vault: USDG disabled");
+    }
 
-        useSwapPricing = true;
-
-        updateCumulativeFundingRate(_tokenIn, _tokenIn);
-        updateCumulativeFundingRate(_tokenOut, _tokenOut);
-
-        uint256 amountIn = _transferIn(_tokenIn);
-        _validate(amountIn > 0, 27);
-
-        uint256 priceIn = getMinPrice(_tokenIn);
-        uint256 priceOut = getMaxPrice(_tokenOut);
-
-        uint256 amountOut = amountIn.mul(priceIn).div(priceOut);
-        amountOut = adjustForDecimals(amountOut, _tokenIn, _tokenOut);
-
-        // adjust usdgAmounts by the same usdgAmount as debt is shifted between the assets
-        uint256 usdgAmount = amountIn.mul(priceIn).div(PRICE_PRECISION);
-        usdgAmount = adjustForDecimals(usdgAmount, _tokenIn, usdg);
-
-        uint256 feeBasisPoints = vaultUtils.getSwapFeeBasisPoints(_tokenIn, _tokenOut, usdgAmount);
-        uint256 amountOutAfterFees = _collectSwapFees(_tokenOut, amountOut, feeBasisPoints);
-
-        _increaseUsdgAmount(_tokenIn, usdgAmount);
-        _decreaseUsdgAmount(_tokenOut, usdgAmount);
-
-        _increasePoolAmount(_tokenIn, amountIn);
-        _decreasePoolAmount(_tokenOut, amountOut);
-
-        _validateBufferAmount(_tokenOut);
-
-        _transferOut(_tokenOut, amountOutAfterFees, _receiver);
-
-        emit Swap(_receiver, _tokenIn, _tokenOut, amountIn, amountOut, amountOutAfterFees, feeBasisPoints);
-
-        useSwapPricing = false;
-        return amountOutAfterFees;
+    function swap(address, address, address) external override returns (uint256) {
+        revert("Vault: swap disabled");
     }
 
     function increasePosition(address _account, address _collateralToken, address _indexToken, uint256 _sizeDelta, bool _isLong) external override nonReentrant {
@@ -604,6 +542,16 @@ contract Vault is ReentrancyGuard, IVault {
         _increaseReservedAmount(_collateralToken, reserveDelta);
 
         if (_isLong) {
+            if (_sizeDelta > 0) {
+                if (globalLongSizes[_indexToken] == 0) {
+                    globalLongAveragePrices[_indexToken] = price;
+                } else {
+                    globalLongAveragePrices[_indexToken] = getNextGlobalLongAveragePrice(_indexToken, price, _sizeDelta);
+                }
+
+                _increaseGlobalLongSize(_indexToken, _sizeDelta);
+            }
+
             // guaranteedUsd stores the sum of (position.size - position.collateral) for all positions
             // if a fee is charged on the collateral then guaranteedUsd should be increased by that fee amount
             // since (position.size - position.collateral) would have increased by `fee`
@@ -624,6 +572,9 @@ contract Vault is ReentrancyGuard, IVault {
             _increaseGlobalShortSize(_indexToken, _sizeDelta);
         }
 
+        positionLastIncreasedBlock[key] = block.number;
+        positionLastIncreasedPriceNonce[key] = _getLatestPriceNonce(_indexToken);
+
         emit IncreasePosition(key, _account, _collateralToken, _indexToken, collateralDeltaUsd, _sizeDelta, _isLong, price, fee);
         emit UpdatePosition(key, position.size, position.collateral, position.averagePrice, position.entryFundingRate, position.reserveAmount, position.realisedPnl, price);
     }
@@ -631,6 +582,13 @@ contract Vault is ReentrancyGuard, IVault {
     function decreasePosition(address _account, address _collateralToken, address _indexToken, uint256 _collateralDelta, uint256 _sizeDelta, bool _isLong, address _receiver) external override nonReentrant returns (uint256) {
         _validateGasPrice();
         _validateRouter(_account);
+        bytes32 key = getPositionKey(_account, _collateralToken, _indexToken, _isLong);
+        _validateCloseGuard(key, _indexToken);
+
+        // Close settles PnL at the same price basis as entry (spot). The TWAP-guarded price is used
+        // only for the liquidation trigger (see liquidatePosition) -- the sole place manipulation
+        // resistance is needed. Keeping entry and close on one basis removes the entry-vs-close
+        // basis that could otherwise be arbitraged against the LP vault (acceptance P1-1).
         return _decreasePosition(_account, _collateralToken, _indexToken, _collateralDelta, _sizeDelta, _isLong, _receiver);
     }
 
@@ -680,9 +638,13 @@ contract Vault is ReentrancyGuard, IVault {
             emit ClosePosition(key, position.size, position.collateral, position.averagePrice, position.entryFundingRate, position.reserveAmount, position.realisedPnl);
 
             delete positions[key];
+            delete positionLastIncreasedBlock[key];
+            delete positionLastIncreasedPriceNonce[key];
         }
 
-        if (!_isLong) {
+        if (_isLong) {
+            _decreaseGlobalLongSize(_indexToken, _sizeDelta);
+        } else {
             _decreaseGlobalShortSize(_indexToken, _sizeDelta);
         }
 
@@ -711,6 +673,7 @@ contract Vault is ReentrancyGuard, IVault {
         bytes32 key = getPositionKey(_account, _collateralToken, _indexToken, _isLong);
         Position memory position = positions[key];
         _validate(position.size > 0, 35);
+        _validateCloseGuard(key, _indexToken);
 
         (uint256 liquidationState, uint256 marginFees) = validateLiquidation(_account, _collateralToken, _indexToken, _isLong, false);
         _validate(liquidationState != 0, 36);
@@ -739,11 +702,15 @@ contract Vault is ReentrancyGuard, IVault {
             _increasePoolAmount(_collateralToken, usdToTokenMin(_collateralToken, remainingCollateral));
         }
 
-        if (!_isLong) {
+        if (_isLong) {
+            _decreaseGlobalLongSize(_indexToken, position.size);
+        } else {
             _decreaseGlobalShortSize(_indexToken, position.size);
         }
 
         delete positions[key];
+        delete positionLastIncreasedBlock[key];
+        delete positionLastIncreasedPriceNonce[key];
 
         // pay the fee receiver using the pool, we assume that in general the liquidated amount should be sufficient to cover
         // the liquidation fees
@@ -803,7 +770,7 @@ contract Vault is ReentrancyGuard, IVault {
         return usdToToken(_token, _usdAmount, getMinPrice(_token));
     }
 
-    function usdToTokenMin(address _token, uint256 _usdAmount) public view returns (uint256) {
+    function usdToTokenMin(address _token, uint256 _usdAmount) public override view returns (uint256) {
         if (_usdAmount == 0) { return 0; }
         return usdToToken(_token, _usdAmount, getMaxPrice(_token));
     }
@@ -915,6 +882,19 @@ contract Vault is ReentrancyGuard, IVault {
         return _nextPrice.mul(nextSize).div(divisor);
     }
 
+    function getNextGlobalLongAveragePrice(address _indexToken, uint256 _nextPrice, uint256 _sizeDelta) public view returns (uint256) {
+        uint256 size = globalLongSizes[_indexToken];
+        uint256 averagePrice = globalLongAveragePrices[_indexToken];
+        uint256 priceDelta = averagePrice > _nextPrice ? averagePrice.sub(_nextPrice) : _nextPrice.sub(averagePrice);
+        uint256 delta = size.mul(priceDelta).div(averagePrice);
+        bool hasProfit = _nextPrice > averagePrice;
+
+        uint256 nextSize = size.add(_sizeDelta);
+        uint256 divisor = hasProfit ? nextSize.add(delta) : nextSize.sub(delta);
+
+        return _nextPrice.mul(nextSize).div(divisor);
+    }
+
     function getGlobalShortDelta(address _token) public view returns (bool, uint256) {
         uint256 size = globalShortSizes[_token];
         if (size == 0) { return (false, 0); }
@@ -924,6 +904,19 @@ contract Vault is ReentrancyGuard, IVault {
         uint256 priceDelta = averagePrice > nextPrice ? averagePrice.sub(nextPrice) : nextPrice.sub(averagePrice);
         uint256 delta = size.mul(priceDelta).div(averagePrice);
         bool hasProfit = averagePrice > nextPrice;
+
+        return (hasProfit, delta);
+    }
+
+    function getGlobalLongDelta(address _token) public view returns (bool, uint256) {
+        uint256 size = globalLongSizes[_token];
+        if (size == 0) { return (false, 0); }
+
+        uint256 nextPrice = getMinPrice(_token);
+        uint256 averagePrice = globalLongAveragePrices[_token];
+        uint256 priceDelta = averagePrice > nextPrice ? averagePrice.sub(nextPrice) : nextPrice.sub(averagePrice);
+        uint256 delta = size.mul(priceDelta).div(averagePrice);
+        bool hasProfit = nextPrice > averagePrice;
 
         return (hasProfit, delta);
     }
@@ -983,11 +976,8 @@ contract Vault is ReentrancyGuard, IVault {
         return vaultUtils.getFeeBasisPoints(_token, _usdgDelta, _feeBasisPoints, _taxBasisPoints, _increment);
     }
 
-    function getTargetUsdgAmount(address _token) public override view returns (uint256) {
-        uint256 supply = IERC20(usdg).totalSupply();
-        if (supply == 0) { return 0; }
-        uint256 weight = tokenWeights[_token];
-        return weight.mul(supply).div(totalTokenWeights);
+    function getTargetUsdgAmount(address) public override view returns (uint256) {
+        return 0;
     }
 
     function _reduceCollateral(address _account, address _collateralToken, address _indexToken, uint256 _collateralDelta, uint256 _sizeDelta, bool _isLong) private returns (uint256, uint256) {
@@ -1078,18 +1068,13 @@ contract Vault is ReentrancyGuard, IVault {
         _validate(approvedRouters[_account][msg.sender], 41);
     }
 
-    function _validateTokens(address _collateralToken, address _indexToken, bool _isLong) private view {
-        if (_isLong) {
-            _validate(_collateralToken == _indexToken, 42);
-            _validate(whitelistedTokens[_collateralToken], 43);
-            _validate(!stableTokens[_collateralToken], 44);
-            return;
-        }
-
-        _validate(whitelistedTokens[_collateralToken], 45);
-        _validate(stableTokens[_collateralToken], 46);
-        _validate(!stableTokens[_indexToken], 47);
-        _validate(shortableTokens[_indexToken], 48);
+    function _validateTokens(address _collateralToken, address _indexToken, bool) private view {
+        _validate(_collateralToken == collateralToken, 42);
+        _validate(whitelistedTokens[_collateralToken], 43);
+        _validate(stableTokens[_collateralToken], 44);
+        _validate(whitelistedTokens[_indexToken], 45);
+        _validate(!stableTokens[_indexToken], 46);
+        _validate(shortableTokens[_indexToken], 47);
     }
 
     function _collectSwapFees(address _token, uint256 _amount, uint256 _feeBasisPoints) private returns (uint256) {
@@ -1195,12 +1180,15 @@ contract Vault is ReentrancyGuard, IVault {
     }
 
     function _increaseGlobalShortSize(address _token, uint256 _amount) internal {
+        if (_amount == 0) {
+            return;
+        }
+
         globalShortSizes[_token] = globalShortSizes[_token].add(_amount);
 
         uint256 maxSize = maxGlobalShortSizes[_token];
-        if (maxSize != 0) {
-            require(globalShortSizes[_token] <= maxSize, "Vault: max shorts exceeded");
-        }
+        require(maxSize > 0, "Vault: max shorts not set");
+        require(globalShortSizes[_token] <= maxSize, "Vault: max shorts exceeded");
     }
 
     function _decreaseGlobalShortSize(address _token, uint256 _amount) private {
@@ -1211,6 +1199,37 @@ contract Vault is ReentrancyGuard, IVault {
         }
 
         globalShortSizes[_token] = size.sub(_amount);
+    }
+
+    function _increaseGlobalLongSize(address _token, uint256 _amount) private {
+        if (_amount == 0) {
+            return;
+        }
+
+        globalLongSizes[_token] = globalLongSizes[_token].add(_amount);
+
+        uint256 maxSize = maxGlobalLongSizes[_token];
+        require(maxSize > 0, "Vault: max longs not set");
+        require(globalLongSizes[_token] <= maxSize, "Vault: max longs exceeded");
+    }
+
+    function _decreaseGlobalLongSize(address _token, uint256 _amount) private {
+        uint256 size = globalLongSizes[_token];
+        if (_amount > size) {
+          globalLongSizes[_token] = 0;
+          return;
+        }
+
+        globalLongSizes[_token] = size.sub(_amount);
+    }
+
+    function _validateCloseGuard(bytes32 _key, address _indexToken) private view {
+        _validate(positionLastIncreasedBlock[_key] != block.number, 55);
+        _validate(positionLastIncreasedPriceNonce[_key] != _getLatestPriceNonce(_indexToken), 56);
+    }
+
+    function _getLatestPriceNonce(address _token) private view returns (uint128) {
+        return INativeOracleAdapter(priceFeed).getLatestNonce(_token);
     }
 
     // we have this validation as a function instead of a modifier to reduce contract size
