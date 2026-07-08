@@ -1,0 +1,9 @@
+Gravity Perp DEX is forked from GMX v1 contracts:
+
+    https://github.com/gmx-io/gmx-contracts
+
+The upstream GMX v1 contracts are licensed under the MIT License. This fork preserves the MIT
+license text and Solidity SPDX headers. Modifications in this repository adapt the GMX v1 codebase
+for a Gravity L1 single-collateral perpetual DEX prototype using Gravity NativeOracle.
+
+This fork is not audited and is intended for testnet/development use only.
