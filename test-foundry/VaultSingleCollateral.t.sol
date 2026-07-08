@@ -166,11 +166,19 @@ contract VaultSingleCollateralTest {
 
     function testMandatoryLongOiCap() public {
         vault.setMaxGlobalLongSize(address(btc), 500 * PRICE_PRECISION);
+
+        // below the cap succeeds ...
+        _openLong(100 * 10 ** 18, 400 * PRICE_PRECISION);
+        require(vault.globalLongSizes(address(btc)) == 400 * PRICE_PRECISION, "open below cap failed");
+
+        // ... and crossing it reverts (400 + 200 > 500), pinning the revert to the OI cap, not some
+        // unrelated failure (the same call shape just succeeded).
         stable.mint(address(this), 100 * 10 ** 18);
         stable.transfer(address(vault), 100 * 10 ** 18);
-
         vm.expectRevert();
-        vault.increasePosition(address(this), address(stable), address(btc), 1_000 * PRICE_PRECISION, true);
+        vault.increasePosition(address(this), address(stable), address(btc), 200 * PRICE_PRECISION, true);
+
+        require(vault.globalLongSizes(address(btc)) == 400 * PRICE_PRECISION, "OI cap not enforced");
     }
 
     function testSameBlockAndSameNonceCloseGuard() public {
@@ -245,11 +253,10 @@ contract VaultSingleCollateralTest {
         require(localVault.poolAmounts(address(rst)) == 999 * 10 ** 18, "unexpected pool amount");
     }
 
-    function invariantReservedNeverExceedsPoolAndOiCaps() public view {
-        require(vault.reservedAmounts(address(stable)) <= vault.poolAmounts(address(stable)), "insolvent reserve");
-        require(vault.globalLongSizes(address(btc)) <= vault.maxGlobalLongSizes(address(btc)), "long cap exceeded");
-        require(vault.globalShortSizes(address(btc)) <= vault.maxGlobalShortSizes(address(btc)), "short cap exceeded");
-    }
+    // NOTE: the previous `invariantReservedNeverExceedsPoolAndOiCaps` was removed. Without forge-std's
+    // targetContract it fuzzed every deployed contract (~81% reverts) and exercised almost no state, so
+    // it proved nothing (false green). Real accounting coverage now lives in GlpConservationTest
+    // (a deterministic multi-operation conservation check that catches the P0-1 AUM class).
 
     function _openLong(uint256 collateralAmount, uint256 sizeDelta) internal {
         stable.mint(address(this), collateralAmount);
@@ -361,9 +368,133 @@ contract GlpAumTest {
         require(aum1 <= aum0 + 1 * PRICE_PRECISION && aum0 <= aum1 + 1 * PRICE_PRECISION, "aum drifted on round trip");
     }
 
+    // An underwater, not-yet-liquidated long must credit LPs only up to its collateral, not the full
+    // (uncollectable) loss -- otherwise AUM/GLP is transiently over-valued by trader bad debt.
+    function testAumCapsLongLossAtCollateral() public {
+        _seedLong(100 * 10 ** 18, 1_000 * PRICE_PRECISION); // 10x long, collateral ~99
+        uint256 aumFlat = glpManager.getAum(true);
+
+        // -15% price: loss ~150 USD exceeds the ~99 collateral (deviation cap is 100% in this config)
+        vm.roll(block.number + 1);
+        oracle.pushPrice(BTC_SOURCE, 2, 17_000 * 10 ** 8);
+
+        uint256 aumDown = glpManager.getAum(true);
+        require(aumDown > aumFlat, "long loss not captured by LPs");
+        // capped at ~collateral (99), NOT the full ~150 loss -> no phantom bad-debt over-credit
+        require(aumDown <= aumFlat + 105 * PRICE_PRECISION, "long loss credit exceeds collateral (uncapped)");
+    }
+
+    function testTwapMinSamplesEnforced() public {
+        adapter.setTwapMinSamples(2);
+        // only nonce 1 exists for btc -> the TWAP path has 1 sample < 2 -> revert
+        vm.expectRevert();
+        adapter.getPrice(address(btc), true, false, false);
+
+        // add a second in-window sample -> 2 samples -> ok
+        vm.roll(block.number + 1);
+        oracle.pushPrice(BTC_SOURCE, 2, 20_000 * 10 ** 8);
+        adapter.getPrice(address(btc), true, false, false);
+    }
+
     function _seedLong(uint256 collateralAmount, uint256 sizeDelta) internal {
         stable.mint(address(this), collateralAmount);
         stable.transfer(address(vault), collateralAmount);
         vault.increasePosition(address(this), address(stable), address(btc), sizeDelta, true);
+    }
+}
+
+// A REAL conservation test (deterministic multi-operation scenario, not a fuzz invariant -- the repo
+// has no forge-std, so a fuzz invariant would target every deployed contract and garble prices, exactly
+// the false-green trap the previous invariant fell into). At a fixed price there is no unrealized PnL, so
+// LP-owned assets == vaultAssets - traderCollateral, and GLP AUM must equal it. The P0-1 double-count
+// made AUM exceed LP-owned assets; _assertConservation() (checked after every step) catches that class.
+contract GlpConservationTest {
+    VaultVm internal constant vm = VaultVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 internal constant PRICE_PRECISION = 10 ** 30;
+    uint256 internal constant TO_USD = 10 ** 12; // 1e18 stable token -> 1e30 USD at $1
+    uint256 internal constant STABLE_SOURCE = 1;
+    uint256 internal constant BTC_SOURCE = 2;
+
+    VaultMockNativeOracle internal oracle;
+    NativeOracleAdapter internal adapter;
+    Vault internal vault;
+    GlpManager internal glpManager;
+    Token internal stable;
+    Token internal btc;
+
+    // ghost: total gross stablecoin collateral traders have deposited, in USD (1e30)
+    uint256 internal ghostTraderCollateralUsd;
+
+    function setUp() public {
+        vm.warp(1_000_000);
+        vm.roll(100);
+
+        stable = new Token();
+        btc = new Token();
+        oracle = new VaultMockNativeOracle();
+        oracle.pushPrice(STABLE_SOURCE, 1, 1 * 10 ** 8);
+        oracle.pushPrice(BTC_SOURCE, 1, 20_000 * 10 ** 8);
+
+        adapter = new NativeOracleAdapter(address(oracle));
+        adapter.setMaxStrictPriceDeviation(1 * 10 ** 28);
+        adapter.setTokenConfig(address(stable), STABLE_SOURCE, true, 9 * 10 ** 29, 11 * 10 ** 29, 30 minutes, 60, 10_000, 5 minutes, 2);
+        adapter.setTokenConfig(address(btc), BTC_SOURCE, false, 1 * 10 ** 30, 1_000_000 * 10 ** 30, 30 minutes, 60, 10_000, 5 minutes, 2);
+
+        vault = new Vault();
+        vault.initialize(address(0), address(0), address(adapter), 5 * PRICE_PRECISION, 100, 100);
+        vault.setVaultUtils(new VaultUtils(vault));
+        vault.setTokenConfig(address(stable), 18, 0, 0, 0, true, false);
+        vault.setTokenConfig(address(btc), 18, 1, 0, 0, false, true);
+        vault.setMaxGlobalLongSize(address(btc), 1_000_000 * PRICE_PRECISION);
+        vault.setMaxGlobalShortSize(address(btc), 1_000_000 * PRICE_PRECISION);
+
+        glpManager = new GlpManager(address(vault), address(stable), address(stable), address(0), 0);
+        vault.setManager(address(glpManager), true);
+
+        stable.mint(address(this), 1_000_000 * 10 ** 18);
+        stable.transfer(address(vault), 1_000_000 * 10 ** 18);
+        vault.directPoolDeposit(address(stable));
+    }
+
+    function testConservationAcrossOperations() public {
+        _assertConservation();
+        _openLong(100 * 10 ** 18, 5);    _assertConservation();
+        _openShort(200 * 10 ** 18, 3);   _assertConservation();
+        _lpDeposit(50_000 * 10 ** 18);   _assertConservation();
+        _openLong(500 * 10 ** 18, 10);   _assertConservation();
+        _openShort(300 * 10 ** 18, 8);   _assertConservation();
+        _openLong(50 * 10 ** 18, 20);    _assertConservation();
+        _lpDeposit(10_000 * 10 ** 18);   _assertConservation();
+    }
+
+    function _lpDeposit(uint256 amount) internal {
+        stable.mint(address(this), amount);
+        stable.transfer(address(vault), amount);
+        vault.directPoolDeposit(address(stable));
+    }
+
+    function _openLong(uint256 collateral, uint256 leverage) internal {
+        _open(collateral, leverage, true);
+    }
+
+    function _openShort(uint256 collateral, uint256 leverage) internal {
+        _open(collateral, leverage, false);
+    }
+
+    function _open(uint256 collateral, uint256 leverage, bool isLong) internal {
+        uint256 sizeUsd = collateral * TO_USD * leverage;
+        stable.mint(address(this), collateral);
+        stable.transfer(address(vault), collateral);
+        vault.increasePosition(address(this), address(stable), address(btc), sizeUsd, isLong);
+        ghostTraderCollateralUsd = ghostTraderCollateralUsd + collateral * TO_USD;
+    }
+
+    function _assertConservation() internal view {
+        uint256 assetsUsd = stable.balanceOf(address(vault)) * TO_USD;
+        uint256 lpOwned = assetsUsd > ghostTraderCollateralUsd ? assetsUsd - ghostTraderCollateralUsd : 0;
+        uint256 aum = glpManager.getAum(false);
+        // AUM (LP value) must never exceed LP-owned assets; the P0-1 double-count violated this.
+        require(aum <= lpOwned + 10 * PRICE_PRECISION, "GLP AUM over-values LP-owned assets");
     }
 }

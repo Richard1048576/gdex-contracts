@@ -133,20 +133,26 @@ contract GlpManager is ReentrancyGuard, Governable, IGlpManager {
         return aum.mul(10 ** USDG_DECIMALS).div(PRICE_PRECISION);
     }
 
+    // Accumulators for getAum, held in a single memory struct to avoid stack-too-deep under 0.6.12.
+    struct AumState {
+        uint256 aum;
+        uint256 shortProfits;
+        uint256 longProfits;
+        uint256 longLosses;
+        uint256 totalLongSize;
+    }
+
     function getAum(bool maximise) public view returns (uint256) {
         uint256 length = vault.allWhitelistedTokensLength();
-        uint256 aum = aumAddition;
-        uint256 shortProfits = 0;
-        uint256 longProfits = 0;
-        uint256 totalLongSize = 0;
         IVault _vault = vault;
         address _collateralToken = _vault.collateralToken();
 
+        AumState memory s;
+        s.aum = aumAddition;
+
         for (uint256 i = 0; i < length; i++) {
             address token = vault.allWhitelistedTokens(i);
-            bool isWhitelisted = vault.whitelistedTokens(token);
-
-            if (!isWhitelisted) {
+            if (!vault.whitelistedTokens(token)) {
                 continue;
             }
 
@@ -154,38 +160,14 @@ contract GlpManager is ReentrancyGuard, Governable, IGlpManager {
             uint256 decimals = _vault.tokenDecimals(token);
 
             if (token == _collateralToken) {
-                uint256 poolAmount = _vault.poolAmounts(token);
-                aum = aum.add(poolAmount.mul(price).div(10 ** decimals));
+                s.aum = s.aum.add(_vault.poolAmounts(token).mul(price).div(10 ** decimals));
             } else {
-                {
-                    uint256 shortSize = _vault.globalShortSizes(token);
-                    if (shortSize > 0) {
-                        (uint256 delta, bool hasProfit) = getGlobalShortDelta(token, price, shortSize);
-                        if (!hasProfit) {
-                            aum = aum.add(delta);
-                        } else {
-                            shortProfits = shortProfits.add(delta);
-                        }
-                    }
-                }
-
-                {
-                    uint256 longSize = _vault.globalLongSizes(token);
-                    if (longSize > 0) {
-                        totalLongSize = totalLongSize.add(longSize);
-                        (uint256 delta, bool hasProfit) = getGlobalLongDelta(token, price, longSize);
-                        if (!hasProfit) {
-                            aum = aum.add(delta);
-                        } else {
-                            longProfits = longProfits.add(delta);
-                        }
-                    }
-                }
+                _accumulateDeltas(s, _vault, token, price);
             }
         }
 
-        uint256 traderProfits = shortProfits.add(longProfits);
-        aum = traderProfits > aum ? 0 : aum.sub(traderProfits);
+        uint256 traderProfits = s.shortProfits.add(s.longProfits);
+        s.aum = traderProfits > s.aum ? 0 : s.aum.sub(traderProfits);
 
         // Long collateral is deposited into poolAmounts[collateralToken] (Vault.increasePosition),
         // but it belongs to traders, not LPs, and is returned on close. Counting it in AUM
@@ -193,10 +175,42 @@ contract GlpManager is ReentrancyGuard, Governable, IGlpManager {
         // Long collateral currently in the pool == sum(globalLongSizes) - guaranteedUsd[collateralToken]
         // (globalLongSizes, guaranteedUsd and the pool deposit move in lockstep on open/close/liq; fees cancel).
         uint256 guaranteed = _vault.guaranteedUsd(_collateralToken);
-        uint256 longCollateral = totalLongSize > guaranteed ? totalLongSize.sub(guaranteed) : 0;
-        aum = longCollateral > aum ? 0 : aum.sub(longCollateral);
+        uint256 longCollateral = s.totalLongSize > guaranteed ? s.totalLongSize.sub(guaranteed) : 0;
 
-        return aumDeduction > aum ? 0 : aum.sub(aumDeduction);
+        // LPs can only capture a long's loss up to its collateral in the pool; any loss beyond
+        // collateral is uncollectable trader bad debt. Cap the long-loss credit at longCollateral so
+        // an underwater, not-yet-liquidated long cannot transiently over-value GLP.
+        uint256 cappedLongLoss = s.longLosses < longCollateral ? s.longLosses : longCollateral;
+        s.aum = s.aum.add(cappedLongLoss);
+
+        s.aum = longCollateral > s.aum ? 0 : s.aum.sub(longCollateral);
+
+        return aumDeduction > s.aum ? 0 : s.aum.sub(aumDeduction);
+    }
+
+    // Accumulate short/long P&L for a non-collateral (index) token into s (memory = by-reference).
+    function _accumulateDeltas(AumState memory s, IVault _vault, address token, uint256 price) private view {
+        uint256 shortSize = _vault.globalShortSizes(token);
+        if (shortSize > 0) {
+            (uint256 delta, bool hasProfit) = getGlobalShortDelta(token, price, shortSize);
+            if (hasProfit) {
+                s.shortProfits = s.shortProfits.add(delta);
+            } else {
+                s.aum = s.aum.add(delta);
+            }
+        }
+
+        uint256 longSize = _vault.globalLongSizes(token);
+        if (longSize > 0) {
+            s.totalLongSize = s.totalLongSize.add(longSize);
+            (uint256 delta, bool hasProfit) = getGlobalLongDelta(token, price, longSize);
+            if (hasProfit) {
+                s.longProfits = s.longProfits.add(delta);
+            } else {
+                // credited to AUM only up to the long collateral (capped in getAum)
+                s.longLosses = s.longLosses.add(delta);
+            }
+        }
     }
 
     function getGlobalShortDelta(address _token, uint256 _price, uint256 _size) public view returns (uint256, bool) {

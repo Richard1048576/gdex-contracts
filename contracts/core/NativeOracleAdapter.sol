@@ -42,6 +42,10 @@ contract NativeOracleAdapter is IVaultPriceFeed, Governable {
     uint256 public priceSampleSpace = 3;
     uint256 public maxStrictPriceDeviation = 0;
     uint256 public spreadThresholdBasisPoints = 30;
+    // Minimum number of in-window samples a TWAP must average. Default 1 preserves behaviour;
+    // set >1 so a single-nonce spike cannot drive liquidation pricing (requires push cadence
+    // faster than twapInterval / twapMinSamples, else TWAP reads revert -- fail-safe, not fail-open).
+    uint256 public twapMinSamples = 1;
 
     mapping(address => TokenConfig) public tokenConfigs;
     mapping(address => uint256) public spreadBasisPoints;
@@ -115,6 +119,11 @@ contract NativeOracleAdapter is IVaultPriceFeed, Governable {
 
     function setMaxStrictPriceDeviation(uint256 _maxStrictPriceDeviation) external override onlyGov {
         maxStrictPriceDeviation = _maxStrictPriceDeviation;
+    }
+
+    function setTwapMinSamples(uint256 _twapMinSamples) external onlyGov {
+        require(_twapMinSamples > 0 && _twapMinSamples <= MAX_TWAP_SAMPLES, "NativeOracleAdapter: invalid twap min");
+        twapMinSamples = _twapMinSamples;
     }
 
     function setTokenConfig(
@@ -295,7 +304,7 @@ contract NativeOracleAdapter is IVaultPriceFeed, Governable {
             cursor = cursor - 1;
         }
 
-        require(count > 0, "NativeOracleAdapter: no twap samples");
+        require(count >= twapMinSamples, "NativeOracleAdapter: insufficient twap samples");
         return total.div(count);
     }
 
